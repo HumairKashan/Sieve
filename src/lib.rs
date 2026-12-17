@@ -1,3 +1,5 @@
+//! Sieve: lightweight auth-log monitoring and intrusion alerting.
+
 pub mod alert;
 pub mod cli;
 pub mod event;

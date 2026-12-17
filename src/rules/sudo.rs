@@ -1,29 +1,31 @@
 use crate::alert::{Alert, Severity};
 use crate::event::LogEvent;
-use chrono::Local;
 
-pub fn check_sudo_usage(ev: &LogEvent) -> Option<Alert> {
-    let raw = &ev.raw;
-
-    // Look for sudo usage
-    if raw.contains("sudo:") {
-        let severity = if raw.to_lowercase().contains("authentication failure") {
-            Severity::High
-        } else if raw.contains("COMMAND=") {
-            Severity::Low
-        } else {
-            Severity::Info
-        };
-
-        return Some(Alert {
-            rule_id: "sudo_usage",
-            severity,
-            ts: ev.ts.or_else(|| Some(Local::now())),
-            ip: ev.ip,
-            user: ev.user.clone(),
-            message: "Sudo command executed or attempted".to_string(),
-            raw: ev.raw.clone(),
-        });
+pub fn check_sudo_usage(ev: &LogEvent, lower: &str) -> Option<Alert> {
+    // "sudo: alice : ..." or "pam_unix(sudo:auth): ..."
+    if !lower.contains("sudo:") {
+        return None;
     }
-    None
+
+    let (severity, message) = if lower.contains("not in sudoers") {
+        (Severity::High, "User not in sudoers attempted sudo")
+    } else if lower.contains("authentication failure")
+        || lower.contains("incorrect password attempt")
+    {
+        (Severity::High, "Failed sudo authentication")
+    } else if ev.raw.contains("COMMAND=") {
+        (Severity::Low, "Sudo command executed")
+    } else {
+        (Severity::Info, "Sudo activity")
+    };
+
+    Some(Alert {
+        rule_id: "sudo_usage",
+        severity,
+        ts: ev.ts,
+        ip: ev.ip,
+        user: ev.user.clone(),
+        message: message.to_string(),
+        raw: ev.raw.clone(),
+    })
 }

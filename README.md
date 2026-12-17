@@ -1,209 +1,128 @@
-# 🛡️ Sentinel
+# Sieve
 
-A fast, lightweight CLI log monitoring and alerting tool written in Rust. Sentinel watches log files in real-time, detects suspicious patterns, and alerts you to potential security issues.
+A small, fast command-line tool that reads Linux auth logs (`/var/log/auth.log`,
+`/var/log/secure`, `journalctl` output) and raises alerts for failed logins,
+brute-force attempts, successful SSH logins and sudo activity.
 
-## ✨ Features
+Sieve grew out of the earlier *Sentinel* project. It keeps the same rules and
+flags, and fixes follow mode, parsing and output problems (see
+[CHANGELOG.md](CHANGELOG.md)).
 
-- **Real-time monitoring** - Follow logs with `tail -f` style live updates
-- **Smart detection** - Built-in rules for common security patterns:
-  - Authentication failures (SSH, sudo, etc.)
-  - Brute-force attack detection with sliding time windows
-  - Sudo command monitoring
-  - Successful SSH logins
-- **Flexible input** - Read from files, stdin, or follow mode
-- **Multiple output formats** - Human-readable colored output or JSON Lines for automation
-- **Statistical summaries** - Aggregated stats by rule, IP, and user
-- **Fast & efficient** - Written in Rust for maximum performance
-
-## 🚀 Installation
-
-### From Source
-
-```bash
-git clone https://github.com/HumairKashan/Sentinel.git
-cd Sentinel
-cargo build --release
-```
-
-The binary will be at `target/release/Sentinel`
-
-### Using Cargo
+## Install
 
 ```bash
 cargo install --path .
+# or
+cargo build --release   # binary at target/release/sieve
 ```
 
-## 📖 Usage
+Needs Rust 1.80 or newer.
 
-### Basic Commands
+## Usage
 
 ```bash
-# Monitor a log file
-sentinel --file /var/log/auth.log
+# Scan a file once
+sieve --file /var/log/auth.log
 
-# Follow a log file in real-time (like tail -f)
-sentinel --file /var/log/auth.log --follow
+# Keep watching it, like tail -f (handles truncation and log rotation)
+sieve --file /var/log/auth.log --follow
 
-# Read from stdin (pipe logs in)
-journalctl -u ssh | sentinel --stdin
+# Read from a pipe
+journalctl -u ssh -o short | sieve --stdin
 
-# Output as JSON Lines for automation
-sentinel --file /var/log/auth.log --json
+# JSON Lines for scripts and SIEMs (the --summary goes to stderr, so stdout stays pure JSON)
+sieve --file /var/log/auth.log --json --summary
 
-# Show summary statistics at the end
-sentinel --file /var/log/auth.log --summary
+# Only what matters
+sieve --file /var/log/auth.log --min-severity medium
 ```
 
-### Advanced Usage
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--file <path>` | | Log file to read (use this or `--stdin`) |
+| `--stdin` | | Read lines from standard input |
+| `--follow` | off | Keep reading new lines from `--file` |
+| `--json` | off | One JSON object per alert |
+| `--summary` | off | Totals by rule, top IPs and top users at the end |
+| `--min-severity <info\|low\|medium\|high>` | `info` | Hide alerts below this level |
+| `--brute-threshold <n>` | `8` | Failures from one IP that count as brute force |
+| `--brute-window-secs <n>` | `60` | Sliding window for that count |
+| `--brute-cooldown-secs <n>` | `300` | Quiet period before alerting on the same IP again |
 
-```bash
-# Customize brute-force detection thresholds
-sentinel --file /var/log/auth.log \
-  --brute-threshold 5 \
-  --brute-window-secs 30
+## Rules
 
-# Monitor SSH logs in real-time with JSON output
-tail -f /var/log/auth.log | sentinel --stdin --json
+| Rule | Severity | Fires on |
+|------|----------|----------|
+| `auth_failure` | Medium | `Failed password/publickey/keyboard-interactive`, and PAM `authentication failure` from services other than sshd |
+| `brute_force` | High | `--brute-threshold` failures from one IP inside `--brute-window-secs` |
+| `ssh_success` | Info | `Accepted password/publickey/keyboard-interactive` |
+| `sudo_usage` | Low / High / Info | Low for a sudo `COMMAND=`, High for a failed sudo password or `NOT in sudoers` |
+
+Notes on how lines are counted:
+
+- sshd logs each bad password twice, once through PAM and once itself. Sieve
+  counts it once, so the brute-force threshold means real attempts.
+- `message repeated N times: [ Failed password ... ]` counts as N failures.
+- For sudo lines, `user` is the person who ran sudo, not the target account.
+- Timestamps: classic syslog (`Jan  2 14:30:12`, year inferred, including
+  December logs read in January) and ISO 8601 / RFC 3339 (the default on newer
+  rsyslog and journald exports).
+- IPv4 and IPv6 (including compressed forms like `2001:db8::1`). The address
+  after `from` or `rhost=` is preferred over any other number in the line.
+
+## Output
+
 ```
-
-## 🔍 Detection Rules
-
-Sentinel includes the following built-in detection rules:
-
-| Rule ID | Severity | Description |
-|---------|----------|-------------|
-| `auth_failure` | Medium | Detects failed password attempts and authentication failures |
-| `ssh_success` | Info | Logs successful SSH logins |
-| `sudo_usage` | Low-High | Monitors sudo command execution and failures |
-| `brute_force` | High | Identifies potential brute-force attacks using sliding time windows |
-
-### Brute-Force Detection
-
-The brute-force detector uses a sliding time window to identify rapid authentication failures from the same IP address:
-
-- Default: 8 failures within 60 seconds triggers an alert
-- Customizable via `--brute-threshold` and `--brute-window-secs`
-- Prevents alert spam with a 5-minute cooldown per IP
-
-## 📊 Example Output
-
-### Pretty Output (Default)
-
+2026-01-02 14:30:54 [High] brute_force ip=192.168.1.100 user=admin :: Possible brute-force attack: 8 failures in 60 seconds
+2026-01-02 14:35:10 [Info] ssh_success ip=10.0.0.50 user=alice :: Successful SSH login
 ```
-[Medium] auth_failure ip=Some(192.168.1.100) user=Some("admin") :: Authentication failure detected
-[Medium] auth_failure ip=Some(192.168.1.100) user=Some("root") :: Authentication failure detected
-[High] brute_force ip=Some(192.168.1.100) user=Some("admin") :: Possible brute-force attack: 8 failures in 60 seconds
-[Info] ssh_success ip=Some(10.0.0.50) user=Some("alice") :: Successful SSH login
-
-== Summary ==
-By rule:
-  auth_failure: 12
-  brute_force: 1
-  ssh_success: 3
-Top IPs:
-  192.168.1.100: 8
-  10.0.0.50: 3
-```
-
-### JSON Output
 
 ```json
-{"rule_id":"auth_failure","severity":"Medium","ts":"2026-01-02T17:30:45+04:00","ip":"192.168.1.100","user":"admin","message":"Authentication failure detected","raw":"Jan  2 17:30:45 server sshd[1234]: Failed password for admin from 192.168.1.100"}
-{"rule_id":"brute_force","severity":"High","ts":"2026-01-02T17:31:15+04:00","ip":"192.168.1.100","user":"admin","message":"Possible brute-force attack: 8 failures in 60 seconds","raw":"..."}
+{"rule_id":"brute_force","severity":"High","ts":"2026-01-02T14:30:54+04:00","ip":"192.168.1.100","user":"admin","message":"Possible brute-force attack: 8 failures in 60 seconds","raw":"Jan  2 14:30:54 server sshd[1008]: Failed password for admin from 192.168.1.100 port 55008 ssh2"}
 ```
 
-## 🏗️ Architecture
+`ts` is `null` when a line has no timestamp Sieve can read.
+
+## Hardening
+
+Log lines are partly attacker-controlled (usernames, for example), so:
+
+- Invalid UTF-8 is replaced, never fatal: one bad byte can't stop monitoring.
+- Control characters are escaped in the human-readable output, so a crafted
+  username can't send escape sequences to your terminal. JSON output is escaped
+  by the serializer.
+- Per-IP state is pruned periodically, so a long `--follow` run against many
+  source addresses doesn't grow without bound.
+
+## Layout
 
 ```
 src/
-├── main.rs           # Entry point and orchestration
-├── cli.rs            # Command-line argument parsing (clap)
-├── reader.rs         # File/stdin reading with follow mode
-├── parser.rs         # Log line parsing (IP, user, timestamp extraction)
-├── event.rs          # LogEvent data structure
-├── rules/
-│   ├── mod.rs        # Detection engine
-│   ├── auth.rs       # Authentication detection rules
-│   ├── sudo.rs       # Sudo monitoring rules
-│   └── brute.rs      # Brute-force detection with sliding windows
-├── alert.rs          # Alert data structure
-├── output.rs         # Output formatting (pretty/JSON)
-└── stats.rs          # Statistics aggregation
+├── main.rs        entry point: wires reader → parser → rules → output
+├── cli.rs         flags (clap)
+├── reader.rs      file / stdin / follow readers
+├── parser.rs      timestamp, IP and user extraction
+├── event.rs       LogEvent
+├── rules/         auth.rs, sudo.rs, brute.rs, and the Engine in mod.rs
+├── alert.rs       Alert and Severity
+├── output.rs      pretty and JSON Lines output, summary
+└── stats.rs       counters for the summary
+tests/
+├── detections.rs  rule engine tests
+└── cli.rs         end-to-end tests of the binary, including follow mode
 ```
 
-## 🔧 Configuration
-
-Create a `rules.yaml` file for custom detection patterns (future feature):
-
-```yaml
-custom_rules:
-  - name: suspicious_user_agent
-    pattern: "curl|wget|python"
-    severity: medium
-    message: "Suspicious user agent detected"
-```
-
-## 🛠️ Development
-
-### Requirements
-
-- Rust 1.70+ (edition 2021)
-- Cargo
-
-### Building
-
-```bash
-cargo build
-```
-
-### Running Tests
+## Development
 
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-### Linting
+## Roadmap
 
-```bash
-cargo clippy
-```
-
-## 📝 Roadmap
-
-- [ ] YAML-based custom rule definitions
-- [ ] Support for more log formats (nginx, Apache, syslog)
-- [ ] Real-time alerting (webhook, email, Slack)
-- [ ] Dashboard/web UI
-- [ ] GeoIP lookup for suspicious IPs
-- [ ] Machine learning-based anomaly detection
-- [ ] Performance metrics and benchmarking
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## 📜 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🙏 Acknowledgments
-
-- Built with [Rust](https://www.rust-lang.org/)
-- Inspired by traditional SIEM tools and security monitoring needs
-- Part of my security tooling portfolio alongside [Network Intrusion Detection System](https://github.com/HumairKashan/NIDS)
-
-## 📧 Contact
-
-**Humair Kashan** - [@HumairKashan](https://github.com/HumairKashan)
-
-Project Link: [https://github.com/HumairKashan/Sentinel](https://github.com/HumairKashan/Sentinel)
-
----
-
-⭐ If you find this project useful, please consider giving it a star on GitHub!
+- Custom rules from `rules.yaml` (the file is a placeholder for now)
+- More log formats (nginx, Apache)
+- Alert sinks (webhook, Slack, email)
+- GeoIP enrichment

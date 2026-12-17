@@ -1,62 +1,99 @@
 use crate::alert::Alert;
-use crate::stats::Stats;
-use anyhow::Result;
+use crate::stats::{ranked, Stats};
+use std::fmt::Write as _;
+use std::io::{self, Write};
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OutputMode {
     Pretty,
     Jsonl,
 }
 
-pub fn print_alert(a: &Alert, mode: OutputMode) -> Result<()> {
+pub fn write_alert(w: &mut impl Write, a: &Alert, mode: OutputMode) -> io::Result<()> {
     match mode {
-        OutputMode::Pretty => {
-            // Clean formatting: show actual values, not Some(...)
-            let ip_str = match a.ip {
-                Some(ip) => format!("ip={}", ip),
-                None => String::new(),
-            };
-
-            let user_str = match &a.user {
-                Some(u) => format!("user={}", u),
-                None => String::new(),
-            };
-
-            // Build the info string, filtering out empty parts
-            let info_parts: Vec<String> = vec![ip_str, user_str]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            let info = if info_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" {} ::", info_parts.join(" "))
-            };
-
-            println!("[{:?}] {}{} {}", a.severity, a.rule_id, info, a.message);
-        }
+        OutputMode::Pretty => writeln!(w, "{}", pretty(a)),
         OutputMode::Jsonl => {
-            println!("{}", serde_json::to_string(a)?);
+            serde_json::to_writer(&mut *w, a)?;
+            writeln!(w)
+        }
+    }
+}
+
+/// One human-readable line, e.g.
+/// `2026-01-02 14:30:12 [Medium] auth_failure ip=1.2.3.4 user=root :: Authentication failure detected`
+pub fn pretty(a: &Alert) -> String {
+    let mut s = String::new();
+    if let Some(ts) = a.ts {
+        let _ = write!(s, "{} ", ts.format("%Y-%m-%d %H:%M:%S"));
+    }
+    let _ = write!(s, "[{}] {}", a.severity, a.rule_id);
+    if let Some(ip) = a.ip {
+        let _ = write!(s, " ip={ip}");
+    }
+    if let Some(u) = &a.user {
+        let _ = write!(s, " user={}", sanitize(u));
+    }
+    let _ = write!(s, " :: {}", sanitize(&a.message));
+    s
+}
+
+/// Escape control characters so log content (which an attacker can partly
+/// choose, e.g. a username) can't inject terminal escape sequences.
+pub fn sanitize(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_string();
+    }
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+pub fn write_summary(w: &mut impl Write, stats: &Stats) -> io::Result<()> {
+    writeln!(w, "\n== Summary ==")?;
+    writeln!(w, "Total alerts: {}", stats.total())?;
+    writeln!(w, "By rule:")?;
+    for (rule, n) in ranked(&stats.by_rule) {
+        writeln!(w, "  {rule}: {n}")?;
+    }
+    if !stats.by_ip.is_empty() {
+        writeln!(w, "Top IPs:")?;
+        for (ip, n) in ranked(&stats.by_ip).into_iter().take(5) {
+            writeln!(w, "  {ip}: {n}")?;
+        }
+    }
+    if !stats.by_user.is_empty() {
+        writeln!(w, "Top users:")?;
+        for (user, n) in ranked(&stats.by_user).into_iter().take(5) {
+            writeln!(w, "  {}: {n}", sanitize(&user))?;
         }
     }
     Ok(())
 }
 
-pub fn print_summary(stats: &Stats) -> Result<()> {
-    println!("\n== Summary ==");
-    println!("By rule:");
-    let mut rules: Vec<_> = stats.by_rule.iter().collect();
-    rules.sort_by_key(|(_, v)| std::cmp::Reverse(**v));
-    for (k, v) in rules {
-        println!("  {k}: {v}");
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alert::Severity;
 
-    println!("Top IPs:");
-    let mut ips: Vec<_> = stats.by_ip.iter().collect();
-    ips.sort_by_key(|(_, v)| std::cmp::Reverse(**v));
-    for (ip, v) in ips.into_iter().take(5) {
-        println!("  {ip}: {v}");
+    #[test]
+    fn pretty_escapes_control_characters() {
+        let a = Alert {
+            rule_id: "auth_failure",
+            severity: Severity::Medium,
+            ts: None,
+            ip: None,
+            user: Some("evil\x1b[2Jname".into()),
+            message: "m".into(),
+            raw: String::new(),
+        };
+        let line = pretty(&a);
+        assert!(!line.contains('\x1b'));
+        assert!(line.contains(r"user=evil\u{1b}[2Jname"));
     }
-    Ok(())
 }

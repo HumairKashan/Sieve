@@ -1,13 +1,21 @@
 use chrono::{DateTime, Local};
 use serde::Serialize;
+use std::fmt;
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Serialize)]
+/// Alert severity, ordered from least to most severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Severity {
     Info,
     Low,
     Medium,
     High,
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

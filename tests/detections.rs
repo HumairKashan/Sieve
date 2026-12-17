@@ -1,184 +1,182 @@
-// Integration tests for detection rules
-// Place this file at: tests/detections.rs
+//! Detection-engine tests against the real library code.
 
+use chrono::{DateTime, Duration, Local, TimeZone};
+use sieve::alert::{Alert, Severity};
+use sieve::event::LogEvent;
+use sieve::parser::parse_line_at;
+use sieve::rules::{BruteForceConfig, Engine};
 use std::net::IpAddr;
-use std::str::FromStr;
 
-// Mock implementations for testing
-// These match the structure in your main crate
-
-#[derive(Debug, Clone)]
-struct LogEvent {
-    ts: Option<chrono::DateTime<chrono::Local>>,
-    ip: Option<IpAddr>,
-    user: Option<String>,
-    raw: String,
+fn t0() -> DateTime<Local> {
+    Local.with_ymd_and_hms(2026, 1, 2, 15, 0, 0).unwrap()
 }
 
-#[derive(Debug, Clone)]
-enum Severity {
-    Info,
-    Low,
-    Medium,
-    High,
+fn failure(ip: &str, at: DateTime<Local>) -> LogEvent {
+    LogEvent {
+        ts: Some(at),
+        ip: Some(ip.parse().unwrap()),
+        user: Some("admin".into()),
+        repeat: 1,
+        raw: format!("sshd[1]: Failed password for admin from {ip} port 22 ssh2"),
+    }
 }
 
-#[derive(Debug, Clone)]
-struct Alert {
-    rule_id: &'static str,
-    severity: Severity,
-    ts: Option<chrono::DateTime<chrono::Local>>,
-    ip: Option<IpAddr>,
-    user: Option<String>,
-    message: String,
-    raw: String,
+fn engine() -> Engine {
+    Engine::new(BruteForceConfig::default())
+}
+
+fn run(engine: &mut Engine, events: &[LogEvent]) -> Vec<Alert> {
+    events.iter().flat_map(|e| engine.process(e)).collect()
+}
+
+fn count(alerts: &[Alert], rule: &str) -> usize {
+    alerts.iter().filter(|a| a.rule_id == rule).count()
+}
+
+/// Parse lines as if read a day after they were written.
+fn parse_all(lines: &[&str]) -> Vec<LogEvent> {
+    let now = t0() + Duration::days(1);
+    lines.iter().filter_map(|l| parse_line_at(l, now)).collect()
 }
 
 #[test]
-fn test_brute_force_detection() {
-    use chrono::{Duration, Local};
-
-    // This test verifies that 8 auth failures from the same IP
-    // within 60 seconds triggers a brute_force alert
-
-    let test_ip = IpAddr::from_str("192.168.1.100").unwrap();
-    let now = Local::now();
-
-    // Create 8 auth failure events from the same IP within 60 seconds
-    let mut failure_events = Vec::new();
-    for i in 0..8 {
-        let event = LogEvent {
-            ts: Some(now + Duration::seconds(i * 7)), // 7 seconds apart
-            ip: Some(test_ip),
-            user: Some("admin".to_string()),
-            raw: format!("Jan 2 15:00:{:02} server sshd[100{}]: Failed password for admin from 192.168.1.100 port 22 ssh2", i * 7, i),
-        };
-        failure_events.push(event);
-    }
-
-    // In a real test with your actual code, you would:
-    // 1. Create a rules::Engine
-    // 2. Process each event
-    // 3. Assert that you get a brute_force alert after the 8th event
-
-    // Example (pseudo-code for what this would look like):
-    /*
-    let mut engine = rules::Engine::new(8, 60);
-    let mut alerts = Vec::new();
-
-    for event in failure_events {
-        let event_alerts = engine.process(&event);
-        alerts.extend(event_alerts);
-    }
-
-    // Assert we got exactly one brute_force alert
-    let brute_force_alerts: Vec<_> = alerts
-        .iter()
-        .filter(|a| a.rule_id == "brute_force")
+fn eight_failures_in_window_raise_one_brute_force_alert() {
+    let ip = "192.168.1.100";
+    let events: Vec<_> = (0..8)
+        .map(|i| failure(ip, t0() + Duration::seconds(i * 7)))
         .collect();
+    let mut e = engine();
 
-    assert_eq!(brute_force_alerts.len(), 1);
-    assert_eq!(brute_force_alerts[0].ip, Some(test_ip));
-    */
+    let first_seven = run(&mut e, &events[..7]);
+    assert_eq!(count(&first_seven, "brute_force"), 0);
+    assert_eq!(count(&first_seven, "auth_failure"), 7);
 
-    // For now, this test just verifies the test data structure
-    assert_eq!(failure_events.len(), 8);
-    assert!(failure_events.iter().all(|e| e.ip == Some(test_ip)));
-
-    // Calculate time span
-    let first_ts = failure_events.first().unwrap().ts.unwrap();
-    let last_ts = failure_events.last().unwrap().ts.unwrap();
-    let span = (last_ts - first_ts).num_seconds();
-
-    assert!(span < 60, "All failures should be within 60 seconds");
+    let last = e.process(&events[7]);
+    let brute: Vec<_> = last.iter().filter(|a| a.rule_id == "brute_force").collect();
+    assert_eq!(brute.len(), 1);
+    assert_eq!(brute[0].ip, Some(ip.parse::<IpAddr>().unwrap()));
+    assert_eq!(brute[0].severity, Severity::High);
 }
 
 #[test]
-fn test_brute_force_cooldown() {
-    // This test verifies that after a brute_force alert,
-    // we don't get another alert for the same IP within 5 minutes
+fn cooldown_suppresses_repeat_alerts_then_expires() {
+    let ip = "192.168.1.100";
+    let mut e = engine();
+    let burst = |start: DateTime<Local>| -> Vec<LogEvent> {
+        (0..8)
+            .map(|i| failure(ip, start + Duration::seconds(i)))
+            .collect()
+    };
 
-    // Test data: 8 failures, then 5 more failures 2 minutes later
-    // Expected: Only ONE brute_force alert (second burst is within cooldown)
-
-    // This would be implemented similar to the above test
-    // but checking that the cooldown prevents duplicate alerts
-
-    assert!(true, "Cooldown test placeholder");
+    assert_eq!(count(&run(&mut e, &burst(t0())), "brute_force"), 1);
+    // Second burst 2 minutes later: inside the 5-minute cooldown.
+    let second = run(&mut e, &burst(t0() + Duration::minutes(2)));
+    assert_eq!(count(&second, "brute_force"), 0);
+    // Third burst 6 minutes after the first alert: alerts again.
+    let third = run(&mut e, &burst(t0() + Duration::minutes(6)));
+    assert_eq!(count(&third, "brute_force"), 1);
 }
 
 #[test]
-fn test_different_ips_separate_tracking() {
-    use chrono::{Duration, Local};
-
-    // Verify that failures from different IPs are tracked separately
-    let ip1 = IpAddr::from_str("192.168.1.100").unwrap();
-    let ip2 = IpAddr::from_str("192.168.1.101").unwrap();
-    let now = Local::now();
-
+fn different_ips_are_tracked_separately() {
     let mut events = Vec::new();
-
-    // 4 failures from IP1
     for i in 0..4 {
-        events.push(LogEvent {
-            ts: Some(now + Duration::seconds(i * 5)),
-            ip: Some(ip1),
-            user: Some("admin".to_string()),
-            raw: format!("Failed password from {}", ip1),
-        });
+        events.push(failure("192.168.1.100", t0() + Duration::seconds(i * 5)));
+        events.push(failure("192.168.1.101", t0() + Duration::seconds(i * 5)));
     }
-
-    // 4 failures from IP2
-    for i in 0..4 {
-        events.push(LogEvent {
-            ts: Some(now + Duration::seconds(i * 5)),
-            ip: Some(ip2),
-            user: Some("admin".to_string()),
-            raw: format!("Failed password from {}", ip2),
-        });
-    }
-
-    // With threshold=8, neither IP should trigger alone
-    // But if they were tracked together (bug), we'd get a false positive
-
-    assert_eq!(events.iter().filter(|e| e.ip == Some(ip1)).count(), 4);
-    assert_eq!(events.iter().filter(|e| e.ip == Some(ip2)).count(), 4);
+    assert_eq!(count(&run(&mut engine(), &events), "brute_force"), 0);
 }
 
 #[test]
-fn test_sliding_window() {
-    use chrono::{Duration, Local};
+fn failures_outside_the_window_do_not_count() {
+    // 8 failures 10s apart span 70s, so at most 7 fall in any 60s window.
+    let events: Vec<_> = (0..8)
+        .map(|i| failure("192.168.1.100", t0() + Duration::seconds(i * 10)))
+        .collect();
+    assert_eq!(count(&run(&mut engine(), &events), "brute_force"), 0);
+}
 
-    // Verify that old failures outside the window are removed
-    let test_ip = IpAddr::from_str("192.168.1.100").unwrap();
-    let now = Local::now();
+#[test]
+fn out_of_order_lines_still_count() {
+    let mut events: Vec<_> = (0..8)
+        .map(|i| failure("10.9.9.9", t0() + Duration::seconds(i)))
+        .collect();
+    events.swap(2, 5);
+    assert_eq!(count(&run(&mut engine(), &events), "brute_force"), 1);
+}
 
-    let mut events = Vec::new();
-
-    // 7 failures spread over 70 seconds (outside 60-second window)
-    for i in 0..7 {
-        events.push(LogEvent {
-            ts: Some(now + Duration::seconds(i * 10)),
-            ip: Some(test_ip),
-            user: Some("admin".to_string()),
-            raw: format!("Failed password at +{}s", i * 10),
-        });
-    }
-
-    // The 8th failure at +70s should NOT trigger brute_force
-    // because the first failure (at 0s) is now >60s old
-    events.push(LogEvent {
-        ts: Some(now + Duration::seconds(70)),
-        ip: Some(test_ip),
-        user: Some("admin".to_string()),
-        raw: "Failed password at +70s".to_string(),
+#[test]
+fn custom_thresholds_are_respected() {
+    let mut e = Engine::new(BruteForceConfig {
+        threshold: 3,
+        window_secs: 10,
+        cooldown_secs: 0,
     });
+    let events: Vec<_> = (0..3)
+        .map(|i| failure("10.0.0.1", t0() + Duration::seconds(i)))
+        .collect();
+    assert_eq!(count(&run(&mut e, &events), "brute_force"), 1);
+}
 
-    assert_eq!(events.len(), 8);
+#[test]
+fn pam_and_sshd_lines_for_one_attempt_count_once() {
+    // Real sshd logs each bad password twice: via PAM and via sshd itself.
+    let mut lines = Vec::new();
+    for i in 0..5 {
+        lines.push(format!("Jan  2 15:00:{i:02} host sshd[{i}]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.7  user=root"));
+        lines.push(format!("Jan  2 15:00:{i:02} host sshd[{i}]: Failed password for root from 198.51.100.7 port 4000 ssh2"));
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let alerts = run(&mut engine(), &parse_all(&refs));
+    // 5 attempts: 5 auth_failure alerts and no brute_force (threshold 8).
+    assert_eq!(count(&alerts, "auth_failure"), 5);
+    assert_eq!(count(&alerts, "brute_force"), 0);
+}
 
-    let first = events.first().unwrap().ts.unwrap();
-    let last = events.last().unwrap().ts.unwrap();
-    let span = (last - first).num_seconds();
+#[test]
+fn message_repeated_counts_toward_brute_force() {
+    let events = parse_all(&[
+        "Jan  2 15:00:00 host sshd[1]: Failed password for root from 10.1.1.1 port 22 ssh2",
+        "Jan  2 15:00:20 host sshd[1]: message repeated 7 times: [ Failed password for root from 10.1.1.1 port 22 ssh2]",
+    ]);
+    assert_eq!(count(&run(&mut engine(), &events), "brute_force"), 1);
+}
 
-    assert!(span > 60, "Events should span more than 60 seconds");
+#[test]
+fn ssh_success_and_sudo_rules() {
+    let events = parse_all(&[
+        "Jan  2 14:35:10 server sshd[2001]: Accepted publickey for alice from 10.0.0.50 port 54321 ssh2",
+        "Jan  2 14:40:22 server sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update",
+        "Jan  2 14:41:00 server sudo: mallory : user NOT in sudoers ; TTY=pts/0 ; PWD=/tmp ; USER=root ; COMMAND=/bin/sh",
+        "Jan  2 14:42:00 server sudo: pam_unix(sudo:auth): authentication failure; logname=eve uid=1000 euid=0 tty=/dev/pts/1 ruser=eve rhost=  user=eve",
+    ]);
+    let alerts = run(&mut engine(), &events);
+
+    let ssh: Vec<_> = alerts
+        .iter()
+        .filter(|a| a.rule_id == "ssh_success")
+        .collect();
+    assert_eq!(ssh.len(), 1);
+    assert_eq!(ssh[0].user.as_deref(), Some("alice"));
+
+    let sudo: Vec<_> = alerts
+        .iter()
+        .filter(|a| a.rule_id == "sudo_usage")
+        .collect();
+    assert_eq!(sudo.len(), 3);
+    assert_eq!(sudo[0].severity, Severity::Low);
+    assert_eq!(sudo[0].user.as_deref(), Some("alice"));
+    assert_eq!(sudo[1].severity, Severity::High);
+    assert_eq!(sudo[1].user.as_deref(), Some("mallory"));
+    assert_eq!(sudo[2].severity, Severity::High);
+    assert_eq!(sudo[2].user.as_deref(), Some("eve"));
+    // A failed sudo password is also a failed login.
+    assert_eq!(count(&alerts, "auth_failure"), 1);
+}
+
+#[test]
+fn unrelated_lines_raise_nothing() {
+    let ev =
+        LogEvent::from_raw("Jan  2 15:00:00 host CRON[1]: (root) CMD (run-parts /etc/cron.hourly)");
+    assert!(engine().process(&ev).is_empty());
 }

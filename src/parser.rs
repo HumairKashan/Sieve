@@ -1,83 +1,112 @@
+//! Best-effort parsing of syslog / auth.log lines.
+
 use crate::event::LogEvent;
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use regex::Regex;
-use std::net::IpAddr;
-use std::str::FromStr;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::LazyLock;
+
+static SYSLOG_TS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})\b",
+    )
+    .unwrap()
+});
+static ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?").unwrap()
+});
+/// Address fields that name the remote side of an auth event.
+static REMOTE_IP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\bfrom|\brhost=)\s*(?P<ip>[0-9A-Fa-f:.]+)").unwrap());
+static IPV4: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^\d.])(?P<ip>\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?:$|[^\d.])").unwrap()
+});
+static REPEATED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"message repeated (?P<n>\d+) times").unwrap());
+
+/// User patterns, most specific first. Order matters: "Failed password for
+/// invalid user X" must yield X, not "invalid".
+static USER_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"[Ii]nvalid user (?P<u>\S+)",
+        r"(?:Failed|Accepted) \S+ for (?P<u>\S+) from",
+        r"\bsudo:\s+(?P<u>[^\s:]+) :",
+        r"\buser=(?P<u>\S+)",
+        r"\bfor user (?P<u>[^\s(]+)",
+        r"\bfor (?P<u>\S+) from",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).unwrap())
+    .collect()
+});
 
 pub fn parse_line(line: &str) -> Option<LogEvent> {
-    // Best-effort parsing:
-    // - timestamp via syslog format
-    // - IP via regex
-    // - user via common patterns
+    parse_line_at(line, Local::now())
+}
 
-    let ts = extract_ts(line);
-    let ip = extract_ip(line);
-    let user = extract_user(line);
-
+/// Same as [`parse_line`], with an explicit "now" used to infer the year of
+/// syslog timestamps (which don't carry one).
+pub fn parse_line_at(line: &str, now: DateTime<Local>) -> Option<LogEvent> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.trim().is_empty() {
+        return None;
+    }
+    let repeat = REPEATED
+        .captures(line)
+        .and_then(|c| c["n"].parse().ok())
+        .unwrap_or(1u32)
+        .max(1);
     Some(LogEvent {
-        ts,
-        ip,
-        user,
+        ts: extract_ts(line, now),
+        ip: extract_ip(line),
+        user: extract_user(line),
+        repeat,
         raw: line.to_string(),
     })
 }
 
 fn extract_ip(s: &str) -> Option<IpAddr> {
-    // Simple IPv4 capture - look for pattern like 192.168.1.100
-    let ipv4_re = Regex::new(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}").ok()?;
-    if let Some(m) = ipv4_re.find(s) {
-        if let Ok(ip) = IpAddr::from_str(m.as_str()) {
+    // Prefer the address named as the remote side ("from X", "rhost=X").
+    for cap in REMOTE_IP.captures_iter(s) {
+        if let Some(ip) = parse_ip_token(&cap["ip"]) {
             return Some(ip);
         }
     }
-
-    // Try IPv6 if IPv4 didn't match
-    let ipv6_re = Regex::new(r"([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}").ok()?;
-    if let Some(m) = ipv6_re.find(s) {
-        if let Ok(ip) = IpAddr::from_str(m.as_str()) {
-            return Some(ip);
-        }
+    if let Some(ip) = IPV4
+        .captures_iter(s)
+        .find_map(|c| c["ip"].parse::<IpAddr>().ok())
+    {
+        return Some(ip);
     }
+    // Any whitespace-separated token that is a valid IPv6 address
+    // (handles compressed forms such as 2001:db8::1).
+    s.split_whitespace()
+        .filter(|t| t.matches(':').count() >= 2)
+        .find_map(|t| {
+            let t = t.trim_matches(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'));
+            t.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        })
+}
 
-    None
+fn parse_ip_token(t: &str) -> Option<IpAddr> {
+    let t = t.trim_end_matches(['.', ':']);
+    t.parse().ok()
 }
 
 fn extract_user(s: &str) -> Option<String> {
-    // Common patterns in auth logs:
-    // "Failed password for <user>"
-    // "Accepted password for <user>"
-    // "for invalid user <user>"
-    // "USER=<user>" (sudo logs - extracts target user, not invoker)
-    let patterns = [
-        r"Failed password for (?P<u>\S+)",
-        r"Accepted \w+ for (?P<u>\S+)",
-        r"invalid user (?P<u>\S+)",
-        r"USER=(?P<u>\S+)",
-        r"for (?P<u>\S+) from",
-    ];
-
-    for p in patterns {
-        if let Ok(re) = Regex::new(p) {
-            if let Some(cap) = re.captures(s) {
-                if let Some(m) = cap.name("u") {
-                    return Some(m.as_str().to_string());
-                }
-            }
-        }
-    }
-    None
+    USER_PATTERNS
+        .iter()
+        .find_map(|re| re.captures(s).map(|c| c["u"].to_string()))
+        .filter(|u| !u.is_empty())
 }
 
-fn extract_ts(s: &str) -> Option<DateTime<Local>> {
-    // Syslog style: "Jan  2 17:30:45" or "Jan 2 17:30:45"
-    let re = Regex::new(
-        r"^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<h>\d{2}):(?P<m>\d{2}):(?P<sec>\d{2})",
-    )
-    .ok()?;
+fn extract_ts(s: &str, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    if let Some(m) = ISO_TS.find(s) {
+        return parse_iso(m.as_str());
+    }
 
-    let cap = re.captures(s)?;
-
-    let mon = match cap.name("mon")?.as_str() {
+    let cap = SYSLOG_TS.captures(s)?;
+    let mon = match &cap["mon"] {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -92,20 +121,46 @@ fn extract_ts(s: &str) -> Option<DateTime<Local>> {
         "Dec" => 12,
         _ => return None,
     };
+    let day: u32 = cap["day"].parse().ok()?;
+    let time = NaiveTime::from_hms_opt(
+        cap["h"].parse().ok()?,
+        cap["m"].parse().ok()?,
+        cap["s"].parse().ok()?,
+    )?;
 
-    let day: u32 = cap.name("day")?.as_str().parse().ok()?;
-    let h: u32 = cap.name("h")?.as_str().parse().ok()?;
-    let m: u32 = cap.name("m")?.as_str().parse().ok()?;
-    let sec: u32 = cap.name("sec")?.as_str().parse().ok()?;
+    // Syslog omits the year. Assume the current one, unless that would put the
+    // line more than a day in the future (e.g. December logs read in January).
+    let build = |year: i32| {
+        NaiveDate::from_ymd_opt(year, mon, day).and_then(|d| {
+            Local
+                .from_local_datetime(&NaiveDateTime::new(d, time))
+                .earliest()
+        })
+    };
+    let ts = build(now.year())?;
+    if ts > now + Duration::days(1) {
+        build(now.year() - 1)
+    } else {
+        Some(ts)
+    }
+}
 
-    // Syslog doesn't include year, assume current year
-    let year = Local::now().year();
-    let nd = chrono::NaiveDate::from_ymd_opt(year, mon, day)?;
-    let nt = chrono::NaiveTime::from_hms_opt(h, m, sec)?;
-    let naive = chrono::NaiveDateTime::new(nd, nt);
-
-    // Convert to local time, handling DST ambiguity properly
-    Local.from_local_datetime(&naive).single()
+fn parse_iso(s: &str) -> Option<DateTime<Local>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&s.replacen(' ', "T", 1)) {
+        return Some(dt.with_timezone(&Local));
+    }
+    // "+0000" style offsets, or no offset at all (treated as local time).
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Local));
+        }
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(n) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Local.from_local_datetime(&n).earliest();
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -113,71 +168,121 @@ mod tests {
     use super::*;
     use chrono::Timelike;
 
-    #[test]
-    fn test_parse_auth_failure() {
-        let line = "Jan  2 15:04:05 server sshd[1234]: Failed password for admin from 192.168.1.100 port 22 ssh2";
-        let event = parse_line(line).unwrap();
-
-        assert!(event.ts.is_some());
-        assert_eq!(event.ip, Some("192.168.1.100".parse().unwrap()));
-        assert_eq!(event.user, Some("admin".to_string()));
-        assert!(event.raw.contains("Failed password"));
+    fn now() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap()
     }
 
     #[test]
-    fn test_parse_ssh_success() {
-        let line = "Jan  2 15:10:23 server sshd[5678]: Accepted publickey for alice from 10.0.0.50 port 54321 ssh2";
-        let event = parse_line(line).unwrap();
-
-        assert!(event.ts.is_some());
-        assert_eq!(event.ip, Some("10.0.0.50".parse().unwrap()));
-        assert_eq!(event.user, Some("alice".to_string()));
+    fn auth_failure_line() {
+        let ev = parse_line_at(
+            "Jan  2 15:04:05 server sshd[1234]: Failed password for admin from 192.168.1.100 port 22 ssh2",
+            now(),
+        )
+        .unwrap();
+        assert!(ev.ts.is_some());
+        assert_eq!(ev.ip, Some("192.168.1.100".parse().unwrap()));
+        assert_eq!(ev.user.as_deref(), Some("admin"));
+        assert_eq!(ev.repeat, 1);
     }
 
     #[test]
-    fn test_parse_sudo() {
-        let line = "Jan  2 16:20:15 server sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/cat /etc/shadow";
-        let event = parse_line(line).unwrap();
-
-        assert!(event.ts.is_some());
-        // Note: extracts target user (root), not invoker (alice)
-        assert_eq!(event.user, Some("root".to_string()));
-        assert!(event.raw.contains("sudo"));
+    fn invalid_user_is_the_name_not_the_word_invalid() {
+        let ev = parse_line_at(
+            "Jan  2 14:42:15 server sshd[2103]: Failed password for invalid user hacker from 203.0.113.50 port 45678 ssh2",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.user.as_deref(), Some("hacker"));
+        assert_eq!(ev.ip, Some("203.0.113.50".parse().unwrap()));
     }
 
     #[test]
-    fn test_timestamp_parsing() {
-        let line = "Jan  2 15:04:05 server message";
-        let ts = extract_ts(line);
-
-        assert!(ts.is_some());
-        let dt = ts.unwrap();
-        assert_eq!(dt.month(), 1);
-        assert_eq!(dt.day(), 2);
-        assert_eq!(dt.hour(), 15);
-        assert_eq!(dt.minute(), 4);
-        assert_eq!(dt.second(), 5);
+    fn ssh_success_line() {
+        let ev = parse_line_at(
+            "Jan  2 15:10:23 server sshd[5678]: Accepted publickey for alice from 10.0.0.50 port 54321 ssh2",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.ip, Some("10.0.0.50".parse().unwrap()));
+        assert_eq!(ev.user.as_deref(), Some("alice"));
     }
 
     #[test]
-    fn test_ip_extraction() {
-        let line = "Failed password from 192.168.1.100 port 22";
-        let ip = extract_ip(line);
-        assert_eq!(ip, Some("192.168.1.100".parse().unwrap()));
+    fn sudo_line_reports_invoking_user() {
+        let ev = parse_line_at(
+            "Jan  2 16:20:15 server sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/cat /etc/shadow",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.user.as_deref(), Some("alice"));
+        assert_eq!(ev.ip, None);
     }
 
     #[test]
-    fn test_user_extraction_multiple_patterns() {
-        let tests = vec![
-            ("Failed password for admin from", "admin"),
-            ("Accepted publickey for alice from", "alice"),
-            ("invalid user hacker from", "hacker"),
-            ("USER=root COMMAND=", "root"),
-        ];
+    fn pam_line_uses_rhost_and_user() {
+        let ev = parse_line_at(
+            "Jan  2 16:20:15 server sshd[9]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.7  user=root",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.ip, Some("198.51.100.7".parse().unwrap()));
+        assert_eq!(ev.user.as_deref(), Some("root"));
+    }
 
-        for (line, expected) in tests {
-            let user = extract_user(line);
-            assert_eq!(user, Some(expected.to_string()));
-        }
+    #[test]
+    fn ipv6_compressed_address() {
+        let ev = parse_line_at(
+            "Jan  2 15:04:05 server sshd[1]: Failed password for root from 2001:db8::1 port 22 ssh2",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.ip, Some("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn version_numbers_are_not_ips() {
+        assert_eq!(extract_ip("openssh 9.6.1.2.3 started"), None);
+        assert_eq!(extract_ip("value 999.1.1.1 here"), None);
+    }
+
+    #[test]
+    fn message_repeated_count() {
+        let ev = parse_line_at(
+            "Jan  2 15:04:05 server sshd[1]: message repeated 5 times: [ Failed password for root from 10.1.1.1 port 22 ssh2]",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ev.repeat, 5);
+        assert_eq!(ev.user.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn syslog_timestamp() {
+        let dt = extract_ts("Jan  2 15:04:05 server message", now()).unwrap();
+        assert_eq!((dt.year(), dt.month(), dt.day()), (2026, 1, 2));
+        assert_eq!((dt.hour(), dt.minute(), dt.second()), (15, 4, 5));
+    }
+
+    #[test]
+    fn syslog_timestamp_from_last_year() {
+        let jan = Local.with_ymd_and_hms(2027, 1, 3, 9, 0, 0).unwrap();
+        let dt = extract_ts("Dec 31 23:59:00 server message", jan).unwrap();
+        assert_eq!(dt.year(), 2026);
+    }
+
+    #[test]
+    fn iso_timestamp() {
+        let dt = extract_ts(
+            "2026-01-02T14:30:12.123456+00:00 server sshd[1]: Failed password",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(dt.with_timezone(&chrono::Utc).hour(), 14);
+    }
+
+    #[test]
+    fn blank_lines_are_skipped() {
+        assert!(parse_line("").is_none());
+        assert!(parse_line("   \r\n").is_none());
     }
 }
